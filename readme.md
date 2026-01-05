@@ -1,6 +1,5 @@
 # SiteSage — AI-Powered RAG Assistant
 
-Short technical README for developers and contributors.
 
 **What this project is**
 - An end-to-end Retrieval-Augmented Generation (RAG) system that indexes websites, YouTube video transcripts, and PDFs; stores vector embeddings in Supabase; and provides a chat interface (web + browser extension) for grounded, source-backed answers.
