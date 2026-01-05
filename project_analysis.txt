@@ -1,0 +1,87 @@
+Project analysis: SiteSage (concise technical overview)
+
+1) What this project is (short)
+- Purpose: An end-to-end Website/Document/Video ingestion + retrieval-augmented generation (RAG) system
+- Goal: Let users index websites, YouTube transcripts, and PDFs, produce vector embeddings, store them in Supabase, and ask grounded (site-specific) or general questions via an LLM.
+
+2) Primary capabilities / user flows
+- Ingest a website: deep crawl (Playwright), extract visible text, chunk it, embed, store.
+- Ingest a YouTube video: fetch transcript (youtube-transcript-api), split into segments, embed, store with timestamps.
+- Ingest a PDF: extract per-page text (pdfplumber), chunk per page, embed, store with page metadata.
+- Chat: user asks question; backend retrieves nearest docs by vector match, constructs context, and calls an LLM to answer in either strict RAG (only use context) or assisted/general mode.
+- Browser extension and Next.js web UI provide ingestion and chat frontends; extension caches ingestion state locally for quick re-use.
+
+3) High-level architecture
+- Frontend: Next.js app in `web_frontend/` with API routes that proxy to backend; a browser extension in `ext_frontend/` enables in-page ingestion/chat.
+- Backend: FastAPI server (`backend/main.py`) exposes endpoints: `/ingest`, `/ingest/youtube`, `/ingest/pdf`, `/chat`, `/recrawl`.
+- Ingestion pipeline: `crawler.py` (Playwright) -> `chunker.py` (token-based chunking with `tiktoken`) -> `embeddings.py` (`sentence-transformers` model `all-MiniLM-L6-v2`) -> `store.py` (writes to Supabase `documents` table).
+- Retrieval: `retriever.py` calls a Supabase RPC `match_documents` with query embedding; results are filtered/limited in Python.
+- Answering: `rag.py` composes retrieved content, selects top documents, calls `llm.py` which uses Groq client to generate answers (LLM model configured there). `llm_general.py` contains a separate general-chat usage of the Groq client.
+
+4) Key files and responsibilities (concise)
+- `backend/main.py`: FastAPI endpoints and orchestration of ingest/chat workflows.
+- `backend/crawler.py`: Playwright-based site crawler and HTML cleaner.
+- `backend/chunker.py`: Tokenizer-based chunking (uses `tiktoken`, chunk size default 800 tokens).
+- `backend/embeddings.py`: Loads `SentenceTransformer("all-MiniLM-L6-v2")` and encodes chunks (normalized numpy arrays).
+- `backend/store.py`: Inserts rows into Supabase `documents` table (fields: content, embedding, source_url, site_id, source_type, timestamp, page_number).
+- `backend/retriever.py`: Calls Supabase RPC `match_documents` to do vector search; applies source-type filtering.
+- `backend/rag.py`: Compose context from retrieved docs and call `llm.generate_answer`; two modes (strict RAG vs assisted reasoning).
+- `backend/llm.py` & `backend/llm_general.py`: LLM wrappers using Groq SDK. `llm.py` enforces strict prompting for grounded responses.
+- `backend/pdf_ingest.py`, `backend/youtube_ingest.py`, `backend/citation_extractor.py`, `backend/site_checker.py`: utilities for PDFs, YouTube, citation extraction, and checking cached ingestion.
+- `web_frontend/`: Next.js UI, pages, and serverless API proxies to the FastAPI backend.
+- `ext_frontend/`: Chrome extension popup + background script to trigger ingestion/chat from browser.
+
+5) Data model & storage behavior
+- Documents table (inferred): stores `content` (text chunk), `embedding` (array), `source_url`, `site_id`, `source_type` (website|youtube|pdf), optional `timestamp` and `page_number`.
+- Vector search: Supabase is used as vector DB; backend uses a stored procedure `match_documents` to return nearest neighbors.
+- Site identity: `crawler.get_site_id(url)` maps URL -> canonical site_id (hostname without www), PDFs and YouTube receive synthetic site_ids (e.g., `pdf-...`, `youtube-...`).
+
+6) Models, libraries, and external services
+- Local models / libs: `sentence-transformers` (`all-MiniLM-L6-v2`) for embeddings; `tiktoken` for chunking tokens; `pdfplumber` for PDFs; `playwright` + `bs4` for crawling.
+- LLM provider: Groq via `groq` Python SDK; code uses model `llama-3.1-8b-instant` in prompts.
+- Vector DB & persistence: Supabase (client configured in `supabase_client.py`).
+- Other: `youtube-transcript-api`, `uvicorn`, `fastapi`.
+
+7) How it composes answers (short technical flow)
+1. User sends question + site_id (site must be ingested for strict RAG).
+2. `rag.rag_chat()` encodes the question using the embedding model, calls `retriever.retrieve_similar()` (Supabase RPC) to fetch top candidates.
+3. Filter top results, concatenate content into a context string (clipped to ~4000 chars), call `llm.generate_answer()`.
+4. `llm.py` crafts a strict prompt (explicit refusal policy) or an assisted prompt depending on `mode`, sends to Groq client, and returns LLM output.
+5. Frontend receives `answer` and `sources` and renders them; extension stores ingestion metadata in `chrome.storage.local` for caching.
+
+8) How to run (inferred from code)
+- Backend: in `backend/` run `python main.py` or `uvicorn main:app --reload --port 8000` (requires env vars `GROQ_API_KEY`, `SUPABASE_URL`, `SUPABASE_KEY`).
+- Frontend: `web_frontend/` is a Next.js app. Run via `pnpm/ npm` using `package.json` scripts (inspect `web_frontend/package.json`).
+- Browser extension: load `ext_frontend/manifest.json` into Chrome as an unpacked extension.
+
+9) Security, secrets, and notable issues
+- Hard-coded secrets: `supabase_client.py` includes a fallback SUPABASE_KEY and `llm_general.py` contains an explicit Groq API key string. These are sensitive and should NOT be committed. `llm.py` expects `GROQ_API_KEY` from env but `llm_general.py` bypasses that. Risk: keys in repo allow immediate access to production resources.
+- Default SUPABASE_URL is present; if it's a real project, anyone with the key can read/write the DB.
+- No authentication on FastAPI endpoints: ingestion, chat, and file uploads are publicly accessible; consider adding access controls or rate limits before public exposure.
+- Playwright used in crawler: launching browsers server-side may be resource-heavy and requires correct OS/browser dependencies.
+
+10) Operational considerations and limitations
+- Chunking strategy: `chunk_text` uses a large default `max_tokens=800` and `overlap=20`—this produces large chunks which may be inefficient for some LLM contexts; also `chunker` uses `tiktoken` and decodes tokens back to text which may sometimes split awkwardly.
+- Embedding normalization: embeddings are normalized in `SentenceTransformer` call; retriever expects numpy -> list conversion for Supabase RPC.
+- Retrieval-safety: `rag.py` filters obvious auth pages but otherwise trusts supabase ranking. There's no secondary keyword-based re-ranking beyond top similarity.
+- Prompt size control: context is truncated to 4000 chars before sending to the LLM to avoid overly long prompts.
+- Error handling: many ingestion flows catch exceptions and surface HTTP 400/500, but some deeper errors may be logged only to console.
+
+11) Recommendations / next steps (practical)
+- Remove hard-coded keys from source and rely on environment variables or secrets manager. Rotate any keys that were committed.
+- Add authentication/authorization on backend endpoints (API key or OIDC) and rate limiting for public endpoints.
+- Validate and limit uploaded PDF sizes to avoid large memory usage; provide background jobs for long ingestions.
+- Add end-to-end tests for ingestion -> embedding -> retrieval -> LLM to catch regressions.
+- Consider more robust source attribution: include chunk offsets and deterministic source deduplication to make citations more reliable.
+
+12) Assumptions made during analysis
+- Inferred database schema from `store.py` insert rows and `site_checker.py` queries.
+- Assumed `match_documents` RPC implements cosine similarity search on an `embedding` column.
+- Did not run the code; analysis is static based on repository files.
+
+Appendix: quick list of sensitive files to review
+- backend/supabase_client.py
+- backend/llm_general.py
+- backend/llm.py (reads env var; ensure env is set)
+
+End of analysis.
