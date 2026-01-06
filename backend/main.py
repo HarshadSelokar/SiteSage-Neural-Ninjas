@@ -149,19 +149,21 @@ def ingest_youtube(req: YouTubeIngestRequest):
         embeddings = embed_chunks(chunks)
         
         # Store with metadata
-        for i, (chunk, emb) in enumerate(zip(chunks, embeddings)):
-            # Estimate timestamp based on position in text
+        # Prepare per-chunk timestamps to allow a single batch insert (reduces many network calls)
+        timestamps = []
+        for i in range(len(chunks)):
             segment_index = min(i * len(result['chunks']) // len(chunks), len(result['chunks']) - 1)
-            timestamp = result['chunks'][segment_index]['metadata']['timestamp']
-            
-            store_chunks(
-                [chunk], 
-                [emb], 
-                req.video_url, 
-                final_site_id,
-                source_type="youtube",
-                timestamp=timestamp
-            )
+            timestamps.append(result['chunks'][segment_index]['metadata']['timestamp'])
+
+        # Batch-insert all chunks/embeddings at once
+        store_chunks(
+            chunks,
+            embeddings,
+            req.video_url,
+            final_site_id,
+            source_type="youtube",
+            timestamp=timestamps,
+        )
         
         return {
             "status": "success",
