@@ -145,3 +145,43 @@ Answer:"""
     )
 
     return response.choices[0].message.content
+
+
+def generate_caption(transcript_snippet: str, ocr_text: str | None = None, video_id: str | None = None, elaborative: bool = True):
+    """
+    Generate a readable, slightly elaborative caption for a video timestamp.
+
+    - `transcript_snippet`: short transcript around the timestamp (may be empty)
+    - `ocr_text`: optional OCR/extracted on-screen text
+    - `video_id`: optional id for context labeling
+    - `elaborative`: if True produce 2-5 sentences; if False produce shorter caption
+
+    This function intentionally does not enforce a strict line-length limit.
+    """
+    parts = []
+    if transcript_snippet:
+        parts.append(f"Transcript excerpt:\n{transcript_snippet}")
+    if ocr_text:
+        parts.append(f"OCR from screen:\n{ocr_text}")
+
+    context = "\n\n".join(parts) if parts else ""
+
+    if elaborative:
+        user_instruction = (
+            "Write a clear, easy-to-understand, slightly elaborative caption for an academic video. "
+            "Aim for 2-5 short sentences that summarize the key idea shown at this timestamp. "
+            "Use plain language, avoid jargon, and expand where helpful for clarity. Do NOT truncate or artificially limit the caption length."
+        )
+    else:
+        user_instruction = "Write a concise 1-2 line caption summarizing the key moment."
+
+    prompt = f"{user_instruction}\n\nReference:\n{context}\n\nCaption:" if context else f"{user_instruction}\n\nCaption:"
+
+    response = client.chat.completions.create(
+        model="llama-3.1-8b-instant",
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.6,
+        max_tokens=256,
+    )
+
+    return response.choices[0].message.content

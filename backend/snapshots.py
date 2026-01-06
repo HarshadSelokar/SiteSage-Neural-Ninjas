@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from llm import generate_answer
+from llm import generate_answer, generate_caption
 from youtube_ingest import extract_video_id, fetch_transcript
 
 # Defer heavy PDF/image imports to runtime to avoid import-time failures
@@ -49,11 +49,9 @@ def snapshot_caption(req: CaptionRequest):
         except Exception:
             transcript_snippet = ""
 
-    prompt = f"Summarize the following transcript snippet into a concise 1-2 line academic study caption.\n\nTranscript:\n{transcript_snippet}\n\nOCR from screen:\n{ocr}\n\nCaption:"
-
-    # Use LLM; site_id set to video id string if available
+    # Use the dedicated caption generator which asks for a more elaborative, readable caption
     try:
-        caption = generate_answer(transcript_snippet, "Provide a 1-2 line caption.", site_id=video_id or "video", mode="general")
+        caption = generate_caption(transcript_snippet, ocr_text=ocr, video_id=video_id, elaborative=True)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Caption generation failed: {e}")
 
@@ -72,54 +70,78 @@ def export_pdf(req: ExportRequest):
     # Lazy-import heavy libraries
     try:
         from reportlab.lib.pagesizes import letter
-        from reportlab.pdfgen import canvas
-        from PIL import Image
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Image, Spacer, PageBreak
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+        from reportlab.lib.units import inch
+        from reportlab.lib import utils
+        from PIL import Image as PILImage
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"PDF export dependencies missing: {e}")
 
-    # Create PDF in memory
+    # Document setup
     buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=letter)
-    width, height = letter
+    doc = SimpleDocTemplate(buf, pagesize=letter, leftMargin=40, rightMargin=40, topMargin=40, bottomMargin=40)
+    page_width, page_height = letter
+    max_image_width = page_width - doc.leftMargin - doc.rightMargin
+    max_image_height = 3.5 * inch
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        'title', parent=styles['Heading3'], fontName='Helvetica-Bold', fontSize=12, leading=14, spaceAfter=6
+    )
+    meta_style = ParagraphStyle('meta', parent=styles['Normal'], fontSize=9, leading=11, textColor='#444444')
+    caption_style = ParagraphStyle('caption', parent=styles['Normal'], fontName='Helvetica-Oblique', fontSize=10, leading=13)
+
+    elements = []
 
     for snap in snapshots:
-        # Draw title and metadata
-        caption = snap.get('caption', '')
-        timestamp = snap.get('timestamp', '')
-        title = snap.get('title', '') or snap.get('videoUrl', '')
+        caption = snap.get('caption', '') or ''
+        timestamp = snap.get('timestamp', '') or ''
+        title = snap.get('title', '') or snap.get('videoUrl', '') or ''
 
-        c.setFont('Helvetica-Bold', 12)
-        c.drawString(40, height - 40, title[:80])
-        c.setFont('Helvetica', 10)
-        c.drawString(40, height - 58, f"Timestamp: {timestamp}")
-        # Insert image if present
+        # Title and timestamp
+        title_text = f"{title}"
+        elements.append(Paragraph(title_text[:200], title_style))
+        if timestamp:
+            elements.append(Paragraph(f"Timestamp: {timestamp}", meta_style))
+        elements.append(Spacer(1, 6))
+
+        # Image
         imgdata = snap.get('imageDataUrl') or snap.get('image_data_url')
-        if imgdata and imgdata.startswith('data:'):
-            header, b64 = imgdata.split(',', 1)
-            imgbytes = base64.b64decode(b64)
+        if imgdata and isinstance(imgdata, str) and imgdata.startswith('data:'):
             try:
-                # Use PIL to open and ensure RGB mode, then use ReportLab ImageReader
-                img = Image.open(io.BytesIO(imgbytes)).convert('RGB')
-                iw, ih = img.size
-                max_w = width - 80
-                max_h = height - 160
-                scale = min(max_w / iw, max_h / ih, 1)
+                header, b64 = imgdata.split(',', 1)
+                imgbytes = base64.b64decode(b64)
+                pil_img = PILImage.open(io.BytesIO(imgbytes)).convert('RGB')
+                iw, ih = pil_img.size
+
+                # Compute scaled dimensions preserving aspect ratio
+                scale = min(max_image_width / iw, max_image_height / ih, 1)
                 draw_w = iw * scale
                 draw_h = ih * scale
 
-                from reportlab.lib.utils import ImageReader
-                reader = ImageReader(io.BytesIO(imgbytes))
-                c.drawImage(reader, 40, height - 60 - draw_h, width=draw_w, height=draw_h)
+                img_io = io.BytesIO()
+                pil_img.save(img_io, format='JPEG')
+                img_io.seek(0)
+
+                rl_img = Image(img_io, width=draw_w, height=draw_h)
+                elements.append(rl_img)
             except Exception as e:
-                # If image fails, skip but log for debugging
-                print(f"[snapshots.export_pdf] image render failed: {e}")
-                pass
+                print(f"[snapshots.export_pdf] image processing failed: {e}")
+        else:
+            # placeholder when no image
+            elements.append(Paragraph('<i>No snapshot image</i>', meta_style))
 
-        # Draw caption below image
-        c.setFont('Helvetica-Oblique', 10)
-        c.drawString(40, 60, (caption or '')[:800])
-        c.showPage()
+        elements.append(Spacer(1, 12))
 
-    c.save()
+        # Caption (wrapped, will not overflow page width)
+        elements.append(Paragraph(caption, caption_style))
+
+        # Footer small note or spacing
+        elements.append(Spacer(1, 18))
+        elements.append(PageBreak())
+
+    # Build PDF
+    doc.build(elements)
     buf.seek(0)
     return StreamingResponse(buf, media_type='application/pdf')

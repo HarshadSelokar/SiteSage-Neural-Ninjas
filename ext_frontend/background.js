@@ -297,34 +297,41 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     (async () => {
       try {
         const { videoUrl } = payload || {};
+        const backendUrl = payload.backendUrl || 'http://127.0.0.1:8000';
+
+        // If snapshots were provided in the payload (selected by popup), use them directly.
+        let snapshotsToSend = payload && payload.snapshots;
         const videoId = (() => { try { const m = (videoUrl || '').match(/(?:v=|youtu\.be\/)([^&?#]+)/); return m ? m[1] : (videoUrl || '').replace(/[^a-z0-9]/gi, '_').slice(0, 32); } catch (e) { return 'unknown'; } })();
-        const key = `snapshots_${videoId}`;
-        chrome.storage.local.get([key], async (res) => {
-          const list = res[key] || [];
+
+        if (!snapshotsToSend || !snapshotsToSend.length) {
+          const key = `snapshots_${videoId}`;
+          const res = await new Promise((resolve) => chrome.storage.local.get([key], resolve));
+          const list = (res && res[key]) || [];
           if (!list.length) { sendResponse({ ok: false, error: 'No snapshots found' }); return; }
-          // Send to backend export endpoint
-          const backendUrl = payload.backendUrl || 'http://127.0.0.1:8000';
-          const resp = await fetch(`${backendUrl}/snapshots/export_pdf`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ snapshots: list, videoUrl }),
-          });
-          if (!resp.ok) {
-            const text = await resp.text();
-            sendResponse({ ok: false, error: `Export failed: ${text}` });
+          snapshotsToSend = list;
+        }
+
+        // Send to backend export endpoint
+        const resp = await fetch(`${backendUrl}/snapshots/export_pdf`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ snapshots: snapshotsToSend, videoUrl }),
+        });
+        if (!resp.ok) {
+          const text = await resp.text();
+          sendResponse({ ok: false, error: `Export failed: ${text}` });
+          return;
+        }
+        const arrayBuffer = await resp.arrayBuffer();
+        const b64 = btoa(String.fromCharCode(...new Uint8Array(arrayBuffer)));
+        const dataUrl = 'data:application/pdf;base64,' + b64;
+        // Trigger download
+        chrome.downloads.download({ url: dataUrl, filename: `sitesage_snapshots_${videoId}.pdf` }, (downloadId) => {
+          if (chrome.runtime.lastError) {
+            sendResponse({ ok: false, error: chrome.runtime.lastError.message });
             return;
           }
-          const arrayBuffer = await resp.arrayBuffer();
-          const b64 = btoa(String.fromCharCode(...new Uint8Array(arrayBuffer)));
-          const dataUrl = 'data:application/pdf;base64,' + b64;
-          // Trigger download
-          chrome.downloads.download({ url: dataUrl, filename: `sitesage_snapshots_${videoId}.pdf` }, (downloadId) => {
-            if (chrome.runtime.lastError) {
-              sendResponse({ ok: false, error: chrome.runtime.lastError.message });
-              return;
-            }
-            sendResponse({ ok: true, data: { downloadId } });
-          });
+          sendResponse({ ok: true, data: { downloadId } });
         });
       } catch (err) {
         console.error('[SiteSage] EXPORT_PDF error', err);

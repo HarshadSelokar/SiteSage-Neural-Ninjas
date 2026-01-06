@@ -220,57 +220,109 @@ function renderChatUI(contentEl, messageEl, siteId, cached, url) {
   });
 
   // Add Export PDF (Finish) button
-  const exp = document.createElement("button");
-  exp.className = "btn-primary";
-  exp.textContent = "Finish & Export PDF";
-  exp.style.marginTop = "8px";
-  exp.style.marginLeft = "8px";
-  status.appendChild(exp);
-  exp.addEventListener("click", async () => {
-    exp.disabled = true;
-    exp.textContent = "Generating PDF...";
-    try {
-      const resp = await new Promise((resolve) => {
-        chrome.runtime.sendMessage({ action: 'EXPORT_PDF', payload: { videoUrl: url, backendUrl: BACKEND_URL } }, (r) => resolve(r));
+  // Show Export and Snapshot controls only for YouTube videos
+  const isYouTubePage = url && (url.includes("youtube.com/watch") || url.includes("youtu.be/"));
+  if (isYouTubePage) {
+    const exp = document.createElement("button");
+    exp.className = "btn-primary";
+    exp.textContent = "Finish & Export PDF";
+    exp.style.marginTop = "8px";
+    exp.style.marginLeft = "8px";
+    status.appendChild(exp);
+    exp.addEventListener("click", async () => {
+      exp.disabled = true;
+      exp.textContent = "Generating PDF...";
+      try {
+        const resp = await new Promise((resolve) => {
+          chrome.runtime.sendMessage({ action: 'EXPORT_PDF', payload: { videoUrl: url, backendUrl: BACKEND_URL } }, (r) => resolve(r));
+        });
+        if (!resp || !resp.ok) throw new Error(resp && resp.error ? resp.error : 'Export failed');
+        alert('PDF export started. Check your downloads.');
+      } catch (err) {
+        alert('Export failed: ' + (err.message || err));
+      } finally {
+        exp.disabled = false;
+        exp.textContent = "Finish & Export PDF";
+      }
+    });
+
+    // Snapshot viewer toggle
+    const snapToggle = document.createElement('button');
+    snapToggle.className = 'btn-secondary';
+    snapToggle.textContent = 'View Snapshots';
+    snapToggle.style.marginTop = '8px';
+    snapToggle.style.marginLeft = '8px';
+    status.appendChild(snapToggle);
+    // Create snapshots panel if not present
+    if (!document.getElementById('snapshotsPanel')) {
+      const panel = document.createElement('div');
+      panel.id = 'snapshotsPanel';
+      panel.style.marginTop = '10px';
+      panel.style.maxHeight = '320px';
+      panel.style.overflowY = 'auto';
+      panel.style.padding = '8px';
+      panel.style.border = '1px solid #e5e7eb';
+      panel.style.borderRadius = '8px';
+      panel.style.background = '#fff';
+      panel.innerHTML = `
+        <div style="display:flex; align-items:center; justify-content:space-between;">
+          <div style="font-weight:700;">Snapshots</div>
+          <div>
+            <button id="exportSelectedBtn" class="btn-primary" style="font-size:12px; padding:6px 8px; margin-left:8px;">Export Selected</button>
+          </div>
+        </div>
+        <div id="snapshotsList">Loading...</div>`;
+      status.appendChild(panel);
+
+      // Wire export selected button
+      panel.querySelector('#exportSelectedBtn').addEventListener('click', async () => {
+        const listContainer = document.getElementById('snapshotsList');
+        if (!listContainer) return;
+        const checks = listContainer.querySelectorAll('input[type="checkbox"][data-snap-id]');
+        const selected = [];
+        checks.forEach(ch => { if (ch.checked) selected.push(ch.dataset.snapId); });
+
+        // If none selected, confirm to export all
+        const videoId = (url||'').match(/(?:v=|youtu\.be\/)([^&?#]+)/)?.[1] || (url||'').replace(/[^a-z0-9]/gi,'_').slice(0,32);
+        const key = `snapshots_${videoId}`;
+
+        chrome.storage.local.get([key], async (res) => {
+          const all = res[key] || [];
+          let toExport = [];
+          if (selected.length === 0) {
+            // export all
+            toExport = all;
+          } else {
+            const idSet = new Set(selected);
+            toExport = all.filter(s => idSet.has(s.id));
+          }
+
+          if (!toExport.length) {
+            alert('No snapshots selected to export.');
+            return;
+          }
+
+          // Send selected snapshots directly to background export flow
+          const resp = await new Promise((resolve) => {
+            chrome.runtime.sendMessage({ action: 'EXPORT_PDF', payload: { snapshots: toExport, videoUrl: url, backendUrl: BACKEND_URL } }, (r) => resolve(r));
+          });
+
+          if (!resp || !resp.ok) {
+            alert('Export failed: ' + (resp && resp.error));
+          } else {
+            alert('PDF export started. Check your downloads.');
+          }
+        });
       });
-      if (!resp || !resp.ok) throw new Error(resp && resp.error ? resp.error : 'Export failed');
-      alert('PDF export started. Check your downloads.');
-    } catch (err) {
-      alert('Export failed: ' + (err.message || err));
-    } finally {
-      exp.disabled = false;
-      exp.textContent = "Finish & Export PDF";
     }
-  });
 
-  // Snapshot viewer toggle
-  const snapToggle = document.createElement('button');
-  snapToggle.className = 'btn-secondary';
-  snapToggle.textContent = 'View Snapshots';
-  snapToggle.style.marginTop = '8px';
-  snapToggle.style.marginLeft = '8px';
-  status.appendChild(snapToggle);
-  // Create snapshots panel if not present
-  if (!document.getElementById('snapshotsPanel')) {
-    const panel = document.createElement('div');
-    panel.id = 'snapshotsPanel';
-    panel.style.marginTop = '10px';
-    panel.style.maxHeight = '220px';
-    panel.style.overflowY = 'auto';
-    panel.style.padding = '8px';
-    panel.style.border = '1px solid #e5e7eb';
-    panel.style.borderRadius = '8px';
-    panel.style.background = '#fff';
-    panel.innerHTML = `<div style="font-weight:700;margin-bottom:8px;">Snapshots</div><div id="snapshotsList">Loading...</div>`;
-    status.appendChild(panel);
+    snapToggle.addEventListener('click', () => {
+      const p = document.getElementById('snapshotsPanel');
+      if (!p) return;
+      p.style.display = p.style.display === 'none' ? 'block' : 'none';
+      if (p.style.display !== 'none') loadSnapshots(siteId || url);
+    });
   }
-
-  snapToggle.addEventListener('click', () => {
-    const p = document.getElementById('snapshotsPanel');
-    if (!p) return;
-    p.style.display = p.style.display === 'none' ? 'block' : 'none';
-    if (p.style.display !== 'none') loadSnapshots(siteId || url);
-  });
 
   async function loadSnapshots(videoUrl) {
     const vid = (videoUrl||'').match(/(?:v=|youtu\.be\/)([^&?#]+)/)?.[1] || (videoUrl||'').replace(/[^a-z0-9]/gi,'_').slice(0,32);
@@ -289,6 +341,12 @@ function renderChatUI(contentEl, messageEl, siteId, cached, url) {
         item.style.display = 'flex';
         item.style.gap = '8px';
         item.style.marginBottom = '8px';
+
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.dataset.snapId = s.id;
+        checkbox.style.marginTop = '6px';
+        checkbox.style.marginRight = '6px';
 
         const img = document.createElement('img');
         img.src = s.imageDataUrl;
@@ -332,6 +390,7 @@ function renderChatUI(contentEl, messageEl, siteId, cached, url) {
         meta.appendChild(captionInput);
         meta.appendChild(saveBtn);
 
+        item.appendChild(checkbox);
         item.appendChild(img);
         item.appendChild(meta);
         container.appendChild(item);
