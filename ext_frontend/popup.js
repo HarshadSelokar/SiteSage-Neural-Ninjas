@@ -324,11 +324,31 @@ function renderChatUI(contentEl, messageEl, siteId, cached, url) {
     });
   }
 
-  async function loadSnapshots(videoUrl) {
-    const vid = (videoUrl||'').match(/(?:v=|youtu\.be\/)([^&?#]+)/)?.[1] || (videoUrl||'').replace(/[^a-z0-9]/gi,'_').slice(0,32);
-    const key = `snapshots_${vid}`;
-    chrome.storage.local.get([key], (res) => {
-      const list = res[key] || [];
+  async function loadSnapshots(videoUrlOrSiteId) {
+    // Attempt multiple keys so snapshots are found whether stored by videoId, by site_id (youtube-<id>), or by sanitized url
+    const asUrl = videoUrlOrSiteId || '';
+    const vidFromUrl = (asUrl||'').match(/(?:v=|youtu\.be\/)([^&?#]+)/)?.[1];
+    const sanitized = (asUrl||'').replace(/[^a-z0-9]/gi,'_').slice(0,32);
+
+    const candidates = [];
+    if (vidFromUrl) candidates.push(vidFromUrl);
+    // if site_id was like 'youtube-<id>', extract the part after 'youtube-'
+    const m = (asUrl||'').match(/^youtube-(.+)$/);
+    if (m && m[1]) candidates.push(m[1]);
+    // try the full sanitized string too
+    candidates.push(sanitized);
+
+    // Build storage keys
+    const keys = candidates.map(c => `snapshots_${c}`);
+
+    chrome.storage.local.get(keys, (res) => {
+      let list = [];
+      for (const k of keys) {
+        if (res && Array.isArray(res[k]) && res[k].length) {
+          list = res[k];
+          break;
+        }
+      }
       const container = document.getElementById('snapshotsList');
       if (!container) return;
       if (!list.length) {
@@ -542,27 +562,97 @@ function renderYouTubeIngestUI(contentEl, messageEl, videoUrl) {
       <div class="status-value" style="font-size: 11px;">Video ID: ${escapeHtml(videoId)}</div>
     </div>
     <div style="font-size: 11px; color: #666; margin: 12px 0; line-height: 1.4;">
-      You can index this video directly. Optionally provide a site_id to group with an existing site.
+      Click "Index This Video" to start indexing this video automatically.
     </div>
-    <label style="display:block; font-size: 12px; margin-bottom:4px; color:#444;">Optional site_id</label>
-    <input id="customSiteId" placeholder="leave blank for auto (youtube-${escapeHtml(videoId)})" style="width:100%; padding:8px; border:1px solid #e5e7eb; border-radius:6px; margin-bottom:8px;" />
     <button class="btn-primary" id="ingestYouTubeBtn" style="width: 100%;">Index This Video</button>
-    <button class="btn-secondary" id="copyYouTubeUrl" style="width: 100%; margin-top: 8px;">Copy Video URL</button>
+    <button class="btn-secondary" id="transcribeAudioBtn" style="width: 100%; margin-top: 8px;">Transcribe Audio (Fallback)</button>
   `;
 
   const ingestBtn = document.getElementById("ingestYouTubeBtn");
+
   ingestBtn.addEventListener("click", async () => {
-    const siteIdOverride = document.getElementById("customSiteId").value.trim() || null;
-    ingestYouTubeVideo(videoUrl, siteIdOverride, contentEl, messageEl);
+    // Automatically use current tab URL without requiring manual input
+    ingestYouTubeVideo(videoUrl, null, contentEl, messageEl);
   });
 
-  document.getElementById("copyYouTubeUrl").addEventListener("click", () => {
-    navigator.clipboard.writeText(videoUrl);
-    messageEl.innerHTML = `<div class="message success">✓ URL copied to clipboard</div>`;
-    setTimeout(() => {
-      messageEl.innerHTML = "";
-    }, 2000);
+  document.getElementById("transcribeAudioBtn").addEventListener("click", async () => {
+    const btn = document.getElementById("transcribeAudioBtn");
+    btn.disabled = true;
+    btn.textContent = "Starting transcription...";
+
+    const resp = await new Promise((resolve) => {
+      chrome.runtime.sendMessage(
+        { action: 'transcribeYoutube', backendUrl: BACKEND_URL, videoUrl, siteId: null },
+        (r) => resolve(r)
+      );
+    });
+
+    if (!resp || !resp.ok) {
+      alert('Transcription start failed: ' + (resp && resp.error));
+      btn.disabled = false;
+      btn.textContent = "Transcribe Audio (Fallback)";
+      return;
+    }
+
+    // If backend started a job, it should return job_id
+    const jobId = resp.job_id || (resp.data && resp.data.job_id) || resp.data?.job_id;
+    if (!jobId) {
+      // Sometimes backend returns accepted body directly
+      if (resp.data && resp.data.status === 'accepted' && resp.data.job_id) {
+        pollJobStatus(resp.data.job_id, btn);
+        return;
+      }
+      alert('Transcription request did not return a job id.');
+      btn.disabled = false;
+      btn.textContent = "Transcribe Audio (Fallback)";
+      return;
+    }
+
+    pollJobStatus(jobId, btn);
   });
+
+  function pollJobStatus(jobId, btn) {
+    const statusDivId = 'transcriptionStatus';
+    let statusDiv = document.getElementById(statusDivId);
+    if (!statusDiv) {
+      statusDiv = document.createElement('div');
+      statusDiv.id = statusDivId;
+      statusDiv.style.marginTop = '8px';
+      messageEl.appendChild(statusDiv);
+    }
+
+    const interval = setInterval(async () => {
+      const st = await new Promise((resolve) => {
+        chrome.runtime.sendMessage({ action: 'getJobStatus', backendUrl: BACKEND_URL, jobId }, (r) => resolve(r));
+      });
+      if (!st || !st.ok) {
+        statusDiv.textContent = 'Error fetching job status';
+        clearInterval(interval);
+        btn.disabled = false;
+        btn.textContent = "Transcribe Audio (Fallback)";
+        return;
+      }
+
+      const job = st.data;
+      statusDiv.textContent = `Status: ${job.status} — ${job.progress || 0}%`;
+
+      if (job.status === 'completed') {
+        clearInterval(interval);
+        btn.disabled = false;
+        btn.textContent = "Transcribe Audio (Fallback)";
+        alert('Transcription complete. Site id: ' + (job.result?.site_id || 'unknown'));
+        const siteId = job.result?.site_id || `youtube-${videoId}`;
+        chrome.storage.local.set({ [`site_${siteId}`]: { url: videoUrl, chunksIndexed: 0, pagesIndexed: 0, cached: false, timestamp: Date.now() } }, () => {
+          renderChatUI(contentEl, messageEl, siteId, {}, videoUrl);
+        });
+      } else if (job.status === 'failed') {
+        clearInterval(interval);
+        btn.disabled = false;
+        btn.textContent = "Transcribe Audio (Fallback)";
+        alert('Transcription failed: ' + (job.error || 'unknown'));
+      }
+    }, 2000);
+  }
 }
 
 function renderPDFIngestUI(contentEl, messageEl, pdfUrl) {
@@ -576,7 +666,7 @@ function renderPDFIngestUI(contentEl, messageEl, pdfUrl) {
     <div style="font-size: 11px; color: #666; margin: 12px 0; line-height: 1.4;">
       You can index this PDF directly. Optionally provide a site_id to group with other sources.
     </div>
-    <label style="display:block; font-size: 12px; margin-bottom:4px; color:#444;">Optional site_id</label>
+    <label style="display:block; font-size: 12px; margin-bottom:4px; color:#444;">Put the PDF URL</label>
     <input id="customPdfSiteId" placeholder="leave blank for auto (pdf-${escapeHtml(pdfName)})" style="width:100%; padding:8px; border:1px solid #e5e7eb; border-radius:6px; margin-bottom:8px;" />
     <button class="btn-primary" id="ingestPdfBtn" style="width: 100%;">Index This PDF</button>
   `;

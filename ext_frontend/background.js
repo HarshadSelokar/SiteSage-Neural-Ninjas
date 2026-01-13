@@ -153,6 +153,90 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true; // async response
   }
 
+  if (action === 'transcribeYoutube') {
+    const { backendUrl, videoUrl, siteId } = request;
+    console.log("[SiteSage] transcribe youtube request", { backendUrl, videoUrl, siteId });
+
+    const doFetch = (u) =>
+      fetch(`${u}/ingest/youtube`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ video_url: videoUrl, site_id: siteId || null }),
+      });
+
+    doFetch(backendUrl)
+      .then(async (res) => {
+        if (!res.ok) {
+          const text = await res.text();
+          throw new Error(`Backend ${res.status}: ${text}`);
+        }
+        return res.json();
+      })
+      .then((data) => {
+        // expected: { status: 'accepted', job_id, message } or normal ingest success
+        sendResponse({ ok: true, data, job_id: data.job_id || data.jobId || null });
+      })
+      .catch((err) => {
+        console.warn("[SiteSage] transcribe youtube error", err);
+        const fallbackUrl = backendUrl.includes("127.0.0.1")
+          ? backendUrl.replace("127.0.0.1", "localhost")
+          : backendUrl.includes("localhost")
+          ? backendUrl.replace("localhost", "127.0.0.1")
+          : null;
+        if (fallbackUrl) {
+          doFetch(fallbackUrl)
+            .then(async (res) => {
+              if (!res.ok) {
+                const text = await res.text();
+                throw new Error(`Backend ${res.status}: ${text}`);
+              }
+              return res.json();
+            })
+            .then((data) => sendResponse({ ok: true, data, job_id: data.job_id || data.jobId || null }))
+            .catch((err2) => sendResponse({ ok: false, error: err2.message }));
+          return true;
+        }
+        sendResponse({ ok: false, error: err.message });
+      });
+    return true; // async
+  }
+
+  if (action === 'getJobStatus') {
+    const { backendUrl, jobId } = request;
+    const url = `${backendUrl.replace(/\/$/, '')}/transcription/job/${encodeURIComponent(jobId)}`;
+    fetch(url)
+      .then(async (res) => {
+        if (!res.ok) {
+          const t = await res.text();
+          throw new Error(`Backend ${res.status}: ${t}`);
+        }
+        return res.json();
+      })
+      .then((data) => sendResponse({ ok: true, data }))
+      .catch((err) => {
+        const fallbackUrl = backendUrl.includes("127.0.0.1")
+          ? backendUrl.replace("127.0.0.1", "localhost")
+          : backendUrl.includes("localhost")
+          ? backendUrl.replace("localhost", "127.0.0.1")
+          : null;
+        if (fallbackUrl) {
+          fetch(`${fallbackUrl.replace(/\/$/, '')}/transcription/job/${encodeURIComponent(jobId)}`)
+            .then(async (res) => {
+              if (!res.ok) {
+                const t = await res.text();
+                throw new Error(`Backend ${res.status}: ${t}`);
+              }
+              return res.json();
+            })
+            .then((data) => sendResponse({ ok: true, data }))
+            .catch((err2) => sendResponse({ ok: false, error: err2.message }));
+          return true;
+        }
+        sendResponse({ ok: false, error: err.message });
+      });
+    return true;
+  }
+
   if (action === "ingestPdf") {
     const { backendUrl, pdfUrl, siteId } = request;
     console.log("[SiteSage] ingest pdf request", { backendUrl, pdfUrl, siteId });

@@ -28,7 +28,7 @@
         .sitesage-ss-title { font-size:16px; font-weight:800; color:#0f172a; }
         .sitesage-ss-ts { font-size:12px; color:#475569; }
         .sitesage-ss-img { width:100%; border-radius:8px; object-fit:cover; margin-bottom:12px; }
-        .sitesage-ss-caption { width:100%; min-height:64px; max-height:180px; resize:vertical; padding:10px 12px; font-size:14px; border-radius:8px; border:1px solid #e6eef8; box-shadow:inset 0 1px 0 rgba(255,255,255,0.6); margin-bottom:12px; }
+        .sitesage-ss-caption { width:95%; min-height:64px; max-height:180px; resize:vertical; padding:10px 12px; font-size:14px; border-radius:8px; border:1px solid #e6eef8; box-shadow:inset 0 1px 0 rgba(255,255,255,0.6); margin-bottom:12px; }
         .sitesage-ss-footer { display:flex; justify-content:flex-end; gap:8px; }
         .sitesage-ss-btn-primary { background:linear-gradient(90deg,#06b6d4,#6366f1); color:white; border:none; padding:8px 12px; border-radius:8px; font-weight:700; cursor:pointer; }
         .sitesage-ss-btn-secondary { background:transparent; color:#0f172a; border:1px solid #e6eef8; padding:8px 12px; border-radius:8px; cursor:pointer; }

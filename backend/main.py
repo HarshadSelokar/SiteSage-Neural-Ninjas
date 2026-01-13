@@ -1,7 +1,7 @@
 import sys
 import asyncio
 import uvicorn
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request, BackgroundTasks
 # On Windows, ensure the Proactor event loop is used so subprocesses work
 if sys.platform == "win32":
     try:
@@ -127,35 +127,66 @@ def chat(req: ChatRequest):
     return result
 
 @app.post("/ingest/youtube")
-def ingest_youtube(req: YouTubeIngestRequest):
-    from youtube_ingest import ingest_youtube_video
+def ingest_youtube(req: YouTubeIngestRequest, background_tasks: BackgroundTasks):
+    from youtube_ingest import ingest_youtube_video, process_transcript, transcribe_audio_fallback
     from chunker import chunk_text
     from embeddings import embed_chunks
     from store import store_chunks
+    from job_manager import create_job, update_job
 
     try:
-        # Ingest YouTube video transcript
-        result = ingest_youtube_video(req.video_url, req.site_id)
+        # Try ingest using official captions first
+        try:
+            result = ingest_youtube_video(req.video_url, req.site_id)
+        except ValueError as e:
+            # If there is no transcript, run audio->text fallback in background
+            msg = str(e)
+            if 'No transcript found' in msg or 'Transcripts are disabled' in msg:
+                job_id = create_job('transcription', {'video_url': req.video_url, 'site_id': req.site_id})
+
+                def _run_transcription(video_url, site_id, job_id):
+                    try:
+                        update_job(job_id, status='running', progress=5)
+                        segments = transcribe_audio_fallback(video_url, video_id=None, job_id=job_id)
+                        update_job(job_id, progress=50)
+
+                        # process and store chunks using same pipeline used for captions
+                        chunks = process_transcript(segments, video_url, site_id or f"youtube-{job_id}")
+                        texts = [c['text'] for c in chunks]
+                        combined_text = " ".join(texts)
+                        chunked = chunk_text(combined_text)
+                        embeddings = embed_chunks(chunked)
+                        final_site_id = site_id or f"youtube-{job_id}"
+
+                        timestamps = []
+                        for i in range(len(chunked)):
+                            segment_index = min(i * len(chunks) // len(chunked), len(chunks) - 1)
+                            timestamps.append(chunks[segment_index]['metadata']['timestamp'])
+
+                        store_chunks(chunked, embeddings, video_url, final_site_id, source_type='youtube', timestamp=timestamps)
+
+                        update_job(job_id, status='completed', progress=100, result={'site_id': final_site_id})
+                    except Exception as ex:
+                        update_job(job_id, status='failed', progress=100, error=str(ex))
+
+                background_tasks.add_task(_run_transcription, req.video_url, req.site_id, job_id)
+                return {"status": "accepted", "job_id": job_id, "message": "No captions found; audio transcription started as background job."}
+            # otherwise re-raise to be handled below
+            raise
+
+        # If we have captions, continue synchronously as before
         final_site_id = req.site_id or f"youtube-{result['video_id']}"
-        
-        # Extract text from chunks for further processing
         texts = [chunk['text'] for chunk in result['chunks']]
-        
-        # Chunk the transcript text (combine segments for better context)
         combined_text = " ".join(texts)
         chunks = chunk_text(combined_text)
-        
-        # Generate embeddings
         embeddings = embed_chunks(chunks)
-        
-        # Store with metadata
-        # Prepare per-chunk timestamps to allow a single batch insert (reduces many network calls)
+
+        # Prepare per-chunk timestamps to allow a single batch insert
         timestamps = []
         for i in range(len(chunks)):
             segment_index = min(i * len(result['chunks']) // len(chunks), len(result['chunks']) - 1)
             timestamps.append(result['chunks'][segment_index]['metadata']['timestamp'])
 
-        # Batch-insert all chunks/embeddings at once
         store_chunks(
             chunks,
             embeddings,
@@ -164,7 +195,7 @@ def ingest_youtube(req: YouTubeIngestRequest):
             source_type="youtube",
             timestamp=timestamps,
         )
-        
+
         return {
             "status": "success",
             "chunks_indexed": len(chunks),
@@ -173,11 +204,19 @@ def ingest_youtube(req: YouTubeIngestRequest):
             "video_id": result['video_id'],
             "source_url": result['source_url']
         }
-    
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to ingest YouTube video: {str(e)}")
+
+
+@app.get('/transcription/job/{job_id}')
+def get_transcription_job(job_id: str):
+    from job_manager import get_job
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail='Job not found')
+    return job
 
 
 @app.post("/ingest/pdf")
