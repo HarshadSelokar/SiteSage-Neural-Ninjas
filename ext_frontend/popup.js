@@ -366,7 +366,7 @@ function renderChatUI(contentEl, messageEl, siteId, cached, url) {
         checkbox.type = 'checkbox';
         checkbox.dataset.snapId = s.id;
         checkbox.style.marginTop = '6px';
-        checkbox.style.marginRight = '6px';
+        checkbox.style.marginRight = '11px';
 
         const img = document.createElement('img');
         img.src = s.imageDataUrl;
@@ -399,10 +399,40 @@ function renderChatUI(contentEl, messageEl, siteId, cached, url) {
           chrome.runtime.sendMessage({ action: 'SMART_SNAPSHOT_SAVE', payload: updated }, (r) => {
             if (r && r.ok) {
               alert('Caption saved');
-              loadSnapshots(videoUrl);
+              loadSnapshots(videoUrlOrSiteId);
             } else {
               alert('Save failed: ' + (r && r.error));
             }
+          });
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.textContent = '❌';
+        delBtn.title = 'Delete snapshot';
+        delBtn.style.marginLeft = '0px';
+        delBtn.style.marginRight = '8px';
+        delBtn.style.padding = '0px';
+        delBtn.style.alignSelf = 'flex-start';
+        delBtn.style.background = 'transparent';
+        delBtn.style.border = 'none';
+        delBtn.style.cursor = 'pointer';
+        delBtn.style.fontSize = '16px';
+        delBtn.addEventListener('click', () => {
+          // compute storage key based on this snapshot's videoUrl
+          const vid = (() => {
+            try {
+              const m = (s.videoUrl || '').match(/(?:v=|youtu\.be\/)([^&?#]+)/);
+              return m ? m[1] : (s.videoUrl || '').replace(/[^a-z0-9]/gi,'_').slice(0,32);
+            } catch (e) { return 'unknown'; }
+          })();
+          const key = `snapshots_${vid}`;
+          chrome.storage.local.get([key], (res) => {
+            const list = res[key] || [];
+            const newList = list.filter(x => x.id !== s.id);
+            const obj = {}; obj[key] = newList;
+            chrome.storage.local.set(obj, () => {
+              loadSnapshots(videoUrlOrSiteId);
+            });
           });
         });
 
@@ -410,7 +440,16 @@ function renderChatUI(contentEl, messageEl, siteId, cached, url) {
         meta.appendChild(captionInput);
         meta.appendChild(saveBtn);
 
-        item.appendChild(checkbox);
+        // Group checkbox and delete button in a single container
+        const controlsContainer = document.createElement('div');
+        controlsContainer.style.display = 'flex';
+        controlsContainer.style.flexDirection = 'column';
+        controlsContainer.style.gap = '0px';
+        controlsContainer.style.alignItems = 'left';
+        controlsContainer.appendChild(checkbox);
+        controlsContainer.appendChild(delBtn);
+
+        item.appendChild(controlsContainer);
         item.appendChild(img);
         item.appendChild(meta);
         container.appendChild(item);
